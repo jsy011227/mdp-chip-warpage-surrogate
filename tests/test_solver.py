@@ -1,14 +1,17 @@
 """해석기 검증 테스트.  실행: pytest -q"""
 import sys
 from pathlib import Path
+import copy
 import numpy as np
 import pytest
+from scipy.optimize import brentq
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "solver"))
 from solver import load_params, solve, solve_fields, tim_map, heat_flux_map, warp_peak_to_valley  # noqa: E402
 
 P = load_params()
 F = P["fixed"]
+PC = copy.deepcopy(P); PC["fixed"]["k_si_model"] = "constant"   # 상수 k 모드
 HOT = [55e-6, 25e-6, 25e-6, 0, 0, 3.0, 22e-3, 4e-3, 170e4]   # 모서리 근처 핫스팟 + 볼록 휨
 
 
@@ -19,9 +22,20 @@ def flat_x(k_tim=3.0, hs_q=0.0):
 @pytest.mark.parametrize("nz", [1, 2, 3])
 def test_uniform_matches_analytic(nz):
     """휨 없음 + 균일 발열 → 층 수와 상관없이 T = T_c + q * R (1D 해석해와 정확히 일치)."""
-    _, T = solve(flat_x(), P, nz=nz)
+    _, T = solve(flat_x(), PC, nz=nz)
     R = F["die_thickness"] / F["k_si"] + F["tim_min"] / 3.0 + 1 / F["h_coldplate"]
     assert np.allclose(T, F["t_coolant"] + F["q_avg"] * R, rtol=1e-9)
+
+
+def test_uniform_variable_k_analytic():
+    """k_si(T) 모드: 균일 발열 1D 해석해 (Kirchhoff 변환)와 12층 해석기가 0.05 K 이내로 일치."""
+    q, n_ = F["q_avg"], F["k_si_exp"]
+    Ts = F["t_coolant"] + q * (F["tim_min"] / 3.0 + 1 / F["h_coldplate"])        # 실리콘 윗면
+    th = lambda T: (T + 273.15) / 300.0
+    I = lambda T: F["k_si_ref"] * 300.0 / (n_ + 1) * th(T) ** (n_ + 1)            # ∫k dT
+    Tb = brentq(lambda T: I(T) - I(Ts) - q * F["die_thickness"], Ts, Ts + 50)
+    _, T = solve(flat_x(), P, nz=12)
+    assert abs(T.mean() - Tb) < 0.05
 
 
 @pytest.mark.parametrize("nz", [1, 2])

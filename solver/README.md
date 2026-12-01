@@ -100,3 +100,18 @@ python solver/studies/control_net_order.py  # 약 1분
 
 
 계산 원리 설명(수식·손계산 예제): [THEORY.md](THEORY.md)
+
+## k_Si(T) (temperature-dependent silicon conductivity)
+
+`params.yaml` → `fixed.k_si_model: variable` (default): per-cell $k_{Si}(T) = 148\,(T/300\,\mathrm{K})^{-1.3}$, fixed-point iteration until ΔT < 1e-3 K (≈ 5 iterations, ≈ 0.23 s/solve).
+`k_si_model: constant` → $k_{Si}$ = `k_si` (130 W/m·K).
+
+| Case | constant | variable | Δ |
+|---|---|---|---|
+| 1 lowest T | 60.88 | 60.69 | −0.19 |
+| 2 highest T | 122.06 | 127.92 | +5.86 |
+| 3 median T | 82.16 | 83.13 | +0.97 |
+| 4 max warp | 105.33 | 108.52 | +3.19 |
+| 5 lowest k_TIM | 121.12 | 126.94 | +5.82 |
+
+Test: `test_uniform_variable_k_analytic` (Kirchhoff 1D solution, 12 layers, < 0.05 K).

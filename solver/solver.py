@@ -70,40 +70,57 @@ def heat_flux_map(x, p, n=None):
     return f["q_avg"] + v["hs_q"] * np.exp(-r2 / (2 * f["hs_sigma"] ** 2))
 
 
-def solve_fields(t_tim, q, k_tim, p, nz=None, return_flux=False):
+def k_si_of(T, f):
+    """실리콘 열전도율 [W/m-K]. k_si_model = constant → k_si, variable → k_ref·(T/300 K)^n."""
+    if f.get("k_si_model", "constant") == "constant":
+        return np.full_like(np.asarray(T, float), f["k_si"])
+    return f["k_si_ref"] * ((np.asarray(T, float) + 273.15) / 300.0) ** f["k_si_exp"]
+
+
+def solve_fields(t_tim, q, k_tim, p, nz=None, return_flux=False, tol=1e-3, max_iter=10):
     """TIM 두께 지도와 발열 지도 → 능동면 온도 지도 Tj [°C] (k_tim은 숫자 또는 지도).
 
     nz: 실리콘 층 수 (기본 params solver.si_layers). return_flux=True면 냉각수로 빠져나간
     위치별 열유속 [W/m2]도 함께 돌려준다 (에너지 보존 확인용).
+    k_si_model = variable 이면 셀마다 k_si(T)를 쓰고, 온도 변화가 tol [K] 이하가 될 때까지 반복한다.
     """
     f = p["fixed"]; n = t_tim.shape[0]; nz = int(nz or p["solver"].get("si_layers", 1))
-    L, H, k = f["die_size"], f["die_thickness"], f["k_si"]
+    L, H = f["die_size"], f["die_thickness"]
     dx, dz = L / n, H / nz
     idx = np.arange(nz * n * n).reshape(nz, n, n)          # (z, y, x), z = 0 이 능동면(아래)
-    rows, cols, vals = [], [], []
-    diag = np.zeros(idx.size)
+    hm = lambda a, b: 2 * a * b / (a + b)                  # 이웃 셀 k의 조화평균
+    variable = f.get("k_si_model", "constant") != "constant"
+    K = k_si_of(np.full((nz, n, n), f["t_coolant"] if not variable else 60.0), f)
+    T = None
+    for _ in range(max_iter if variable else 1):
+        rows, cols, vals = [], [], []
+        diag = np.zeros(idx.size)
 
-    def link(a, b, g):                                     # 두 셀 사이 열전도 [W/K]
-        rows.extend([a, b]); cols.extend([b, a]); vals.extend([-g, -g])
-        np.add.at(diag, a, g); np.add.at(diag, b, g)
+        def link(a, b, g):                                 # 두 셀 사이 열전도 [W/K]
+            rows.extend([a, b]); cols.extend([b, a]); vals.extend([-g, -g])
+            np.add.at(diag, a, g); np.add.at(diag, b, g)
 
-    gx, gz = k * dz, k * dx * dx / dz
-    link(idx[:, :, :-1].ravel(), idx[:, :, 1:].ravel(), np.full(nz * n * (n - 1), gx))   # x 방향
-    link(idx[:, :-1, :].ravel(), idx[:, 1:, :].ravel(), np.full(nz * n * (n - 1), gx))   # y 방향
-    if nz > 1:
-        link(idx[:-1].ravel(), idx[1:].ravel(), np.full((nz - 1) * n * n, gz))           # z 방향
-    top = idx[-1].ravel()
-    R_top = dz / 2 / k + (t_tim / np.broadcast_to(k_tim, t_tim.shape)).ravel() + 1 / f["h_coldplate"]
-    g_top = dx * dx / R_top                                 # 윗셀 중심 → 냉각수 [W/K]
-    diag[top] += g_top
-    rhs = np.zeros(idx.size)
-    rhs[top] += g_top * f["t_coolant"]
-    rhs[idx[0].ravel()] += q.ravel() * dx * dx              # 능동면 발열
-    allidx = np.arange(idx.size)
-    A = sp.csr_matrix((np.concatenate(vals + [diag]), (np.concatenate(rows + [allidx]), np.concatenate(cols + [allidx]))),
-                      shape=(idx.size, idx.size))
-    T = spla.spsolve(A.tocsc(), rhs).reshape(nz, n, n)
-    Tj = T[0] + q * (dz / 2) / k                            # 아랫셀 중심 → 능동면으로 보정
+        link(idx[:, :, :-1].ravel(), idx[:, :, 1:].ravel(), (hm(K[:, :, :-1], K[:, :, 1:]) * dz).ravel())   # x 방향
+        link(idx[:, :-1, :].ravel(), idx[:, 1:, :].ravel(), (hm(K[:, :-1, :], K[:, 1:, :]) * dz).ravel())   # y 방향
+        if nz > 1:
+            link(idx[:-1].ravel(), idx[1:].ravel(), (hm(K[:-1], K[1:]) * dx * dx / dz).ravel())            # z 방향
+        top = idx[-1].ravel()
+        R_top = dz / 2 / K[-1].ravel() + (t_tim / np.broadcast_to(k_tim, t_tim.shape)).ravel() + 1 / f["h_coldplate"]
+        g_top = dx * dx / R_top                             # 윗셀 중심 → 냉각수 [W/K]
+        diag[top] += g_top
+        rhs = np.zeros(idx.size)
+        rhs[top] += g_top * f["t_coolant"]
+        rhs[idx[0].ravel()] += q.ravel() * dx * dx          # 능동면 발열
+        allidx = np.arange(idx.size)
+        A = sp.csr_matrix((np.concatenate(vals + [diag]), (np.concatenate(rows + [allidx]), np.concatenate(cols + [allidx]))),
+                          shape=(idx.size, idx.size))
+        T_new = spla.spsolve(A.tocsc(), rhs).reshape(nz, n, n)
+        done = T is not None and np.abs(T_new - T).max() < tol
+        T = T_new
+        if not variable or done:
+            break
+        K = k_si_of(T, f)
+    Tj = T[0] + q * (dz / 2) / K[0]                         # 아랫셀 중심 → 능동면으로 보정
     if return_flux:
         return Tj, ((T[-1].ravel() - f["t_coolant"]) / R_top).reshape(n, n)
     return Tj
